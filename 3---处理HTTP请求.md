@@ -1,215 +1,311 @@
-之前的文章中，我们已经分析了Node.js是怎么处理HTTP请求的，它仅仅用到了单进程模型。那怎么让web应用扩展到多进程模型，以便充分利用服务器硬件资源？答案是cluster。
+Node.js版HTTP实现分析
 
-首先，来一段典型的Node.js主从服务器代码：
+上文“走进Node.js启动过程”中我们算是成功入门了。既然Node.js的强项是处理网络请求，那我们就来分析一个HTTP请求在Node.js中是怎么被处理的，以及JavaScript在这个过程中引入的开销到底有多大。
+
+Node.js采用的网络请求处理模型是IO多路复用。它与传统的主从多线程并发模型是有区别的：只使用有限的线程数（1个），所以占用系统资源很少；操作系统级的异步IO支持，可以减少用户态/内核态切换，并且本身性能更高（因为直接与网卡驱动交互）；JavaScript天生具有保护程序执行现场的能力（闭包），传统模型要么依赖应用程序自己保存现场，或者依赖线程切换时自动完成。当然，并不能说IO多路复用就是最好的并发模型，关键还是看应用场景。
+
+我们来看“hello world”版Node.js网络服务器：
 
 ```javascript
-const cluster = require('cluster');
-const numCPUs = require('os').cpus().length;
-
-if (cluster.isMaster) {
-  for (let i = 0; i < numCPUs; i++) {
-    cluster.fork();
-  }
-} else {
-  require('http').createServer((req, res) => {
+require('http').createServer((req, res) => {
     res.end('hello world');
-  }).listen(3333);
+}).listen(3333);
+```
+
+### 代码思路分析
+
+#### createServer([requestListener])
+
+createServer创建了http.Server对象，它继承自net.Server。事实上，HTTP协议确实是基于TCP协议实现的。createServer的可选参数requestListener用于监听request事件；另外，它也监听connection事件，只不过回调函数是http.Server自己实现的。然后调用listen让http.Server对象在端口3333上监听连接请求并最终创建TCP对象，由tcp\_wrap.h实现。最后会调用TCP对象的listen方法，这才真正在指定端口开始提供服务。我们来看看涉及到的所有JavaScript对象：
+![class-diagram.png](./class-diagram1.png)
+
+涉及到的C++类大多只是对libuv做了一层包装并公布给JavaScript，所以不在这里特别列出。我们有必要提一下[http-parser](https://github.com/nodejs/http-parser)，它是用来解析http请求/响应消息的，本身十分高效：没有任何系统调用，没有内存分配操作，纯C实现。
+
+#### connection事件
+当服务器接受了一个连接请求后，会触发connection事件。我们可以在这个结点获取到套接字文件描述符，之后就可以在这个文件描述符上做流式读或写，也就是所谓的全双工模式。上文提到net.Server的listen方法会创建TCP对象，并且提供TCP对象的onconnection事件回调方法；这里可以利用字段net.Server.maxConnections做过载保护，后面会讲到。并且会把clientHandle（本次连接的套接字文件描述符）封装成net.Socket对象，作为connection事件的参数。我们来看看调用过程：
+
+**tcp\_wrap.cc**
+
+```c++
+void TCPWrap::Listen(const FunctionCallbackInfo<Value>& args) {
+  int err = uv_listen(reinterpret_cast<uv_stream_t*>(&wrap->handle_),
+                      backlog,
+                      OnConnection);
+  args.GetReturnValue().Set(err);
 }
 ```
-主从模型包含一个主进程（master）和多个从进程（worker），主进程负责接收连接请求，以及把单个的请求任务分发给从进程处理；从进程的任务就是不停响应用户请求，直至进入等待状态。如图3-1所示。
 
-![1.png](./1.png)
+*OnConnection* 在**connection\_wrap.cc**中定义
 
-围绕这段代码，本文希望讲述清楚几个关键问题：
-1. 从进程是如何被创建出来的；
-2. 如果指定端口已经被一个进程监听，其它进程尝试重复监听该端口时本应该会报错（EADDRINUSE，即端口已被占用）；那么，Node.js是如何做到多进程监听同一段的？
-3. 生产环境中，怎么提升Node.js进程的可用性？
+```c++
+    // ...省略不重要的代码
+    uv_stream_t* client_handle =
+        reinterpret_cast<uv_stream_t*>(&wrap->handle_);
+    // uv_accept can fail if the new connection has already been closed, in
+    // which case an EAGAIN (resource temporarily unavailable) will be
+    // returned.
+    if (uv_accept(handle, client_handle))
+      return;
 
+    // Successful accept. Call the onconnection callback in JavaScript land.
+    argv[1] = client_obj;
+  // ...省略不重要的代码
+  wrap_data->MakeCallback(env->onconnection_string(), arraysize(argv), argv);
+```
 
-# 进程fork是如何完成的？
-每个从进程对应一个Worker对象，它有如下状态：none、online、listening、dead、disconnected
+上文提到的clientHandle实际上是uv\_accept的第二个参数，指服务当前连接的套接字文件描述符。net.Server的字段 *\_handle* 会在JavaScript侧存储该字段。最后我们上一张流程图：
 
-ChildProcess主要提供进程的创建（spawn）、销毁（kill）以及进程句柄引用计数管理（ref与unref）。在对Process对象进行封装之外，它自身也处理了一些细节问题。例如，在方法spawn中，如果需要主从进程之间建立IPC管道，则通过环境变量NODE\_CHANNEL_FD来告知从进程该管道的文件句柄（fd），这一环境变量会在下面用到。
+![connection.png](./connection1.png)
 
-cluster.fork的主要执行流程：
+#### request事件
+connection事件的回调函数connectionListener（lib/\_http\_server.js）中，首先获取http-parser对象，设置parser.onIncoming回调（马上会用到）。当连接套接字有数据到达时，调用http-parser.execute方法。http-parser在解析过程中会触发如下回调函数：
 
-1. 调用child\_process.spawn
+on\_message\_begin：在开始解析HTTP消息之前，可以设置http-parser的初始状态（注意http-parse有可能是复用的而不是重每次新创建）
 
-2. 创建ChildProcess对象，并初始化其_handle属性为Process对象；Process是process\_wrap.cc中公布给JavaScript的对象，它是对libuv提供的进程创建功能的封装。
+on\_url：解析请求的url，对响应消息不起作用
 
-3. 调用_handle的方法spawn，它实际上会调用libuv的方法uv\_spawn
+on\_status, 解析状态码，只对http响应消息起作用
 
-从进程初始化的不同点：
-1. 因为从进程的环境变量中有NODE\_CHANNEL_FD，所以在bootstrap_node.js中，会调用process.setupChannel；
+on\_head\_field, 头字段名称
 
-2. 调用child\_process.\_forkChild；
+on\_head\_value：头字段对应值
 
-3. 调用internal\child\_process.setupChannel，在子进程的process对象上监听internalMessage消息，在process上添加方法send和\_send，其中send只是对\_send方法的封装。\_send负责合成内部消息格式，例如指定message.cmd为NODE_HANDLE，然后把message写入管道。
+on\_headers\_complete：当所有头解析完成时
 
-父进程创建了管道，通过环境变量NODE\_CHANNEL_FD传递给从进程，并且会监听从进程的internalMessage消息，同时使用ipc管道发送消息。
+on\_body：解析http消息中包含的payload
 
-原来，在internal\child\_process的方法spawn中，父进程会调用setupChannel方法，在从进程对应的ChildProcess实例上设置ipc管道的读写方法，这样主进程就可以和多个从进程通过指定管道交互了。多进程都从同一管道读取数据时，每个进程是否相互独立？
+on\_message\_complete：解析工作结束
 
-怎么调用channel.onread的：
+Node.js中Parser类是对http-parser的包装，它会注册上面所有的回调函数。同时，暴露给JavaScript5个事件：
+kOnHeaders，kOnHeadersComplete，kOnBody，kOnMessageComplete，kOnExecute。在lib/\_http\_common.js中监听了这些事件。其中，当需要强制把头字段回传到JavaScript时会触发kOnHeaders；例如，头字段个数超过32，或者解析结束时仍然有头字段没有回传给JavaScript。当调用完http\_parser\_execute后触发kOnExecute。kOnHeadersComplete事件触发时，会调用parser的onIncoming回调函数。仅仅HTTP头解析完成之后，就会触发request事件。执行流程如下：
 
-1. StreamBase::EditData回调onread
+![request.png](./request1.png)
 
-1. StreamWrap::OnReadImpl调用StreamWrap::EditData
+#### 总结
+说了那么多，其实仍然离不开最基础的套接字编程步骤，对于服务器端依次是：create、bind，listen、accept和close。客户端会经历create、bind、connect和close。想了解更多套接字编程的同学可以参考《UNIX网络编程》。
 
-1. StreamWrap的构造函数会调用set_read_cb设置OnReadImpl
+### HTTP场景分析
+上面提到的Node.js版hello world只涵盖了HTTP处理最基本的情况，但是也足以说明Node.js处理得非常简洁。现在，我们来分析一些典型的HTTP场景。
+#### 1. keep-alive
 
-1. StreamWrap::set_read_cb设置属性StreamWrap::read_cb_
+  对于前端应用，HTTP请求瞬间数量比较多，但每个请求传输的数据一般不大；这时，用同一个TCP连接处理同一个用户发出的HTTP请求可以显著提高性能。但是keep-alive也不是万能的，如果用户每次只发起一个请求，它反而会因为延长连接的生存时间，浪费服务器资源。
 
-1. StreamWrap::OnRead中引用属性read_cb_
+ 针对同一个连接，Node.js会维持一个incoming队列和一个outgoing队列。应用程序通过监听request事件，可以访问ServerResponse和IncomingMessage对象，当请求处理完成之后（调用response.end()）,ServerResponse会响应finish事件。如果它是本次连接上最后一个response对象，则准备关闭连接；否则，继续触发request事件。每个连接最长超时时间默认为2分钟，可以通过http.Server.setTimeout调整。
+ 现在把我们的Node.js版hello world修改一下
 
-1. StreamWrap::ReadStart调用uv_read_start时传递Streamwrap::OnRead作为第3个参数：
+ ```javascript
+ var delay = [2000, 30, 500];
+ var i = 0;
+ require('http').createServer((req, res) => {
+     // 为了让请求模拟更真实，会调整每个请求的响应时间
+     setTimeout(() => {
+         res.end('hello world');
+     }, delay[i]);
+     i = (i+1)%(delay.length);
+ }).listen(3333, () => {
+     // listen的回调函数
+     console.log('listen at 3333');
+ });
+ ```
+
+ 客户端代码如下：
+
+ ```javascript
+ var http = require('http');
+
+// 设置HTTP agent开启keep-alive模式
+// 套接字的打开时间维持1分钟
+ var agent = new http.Agent({
+     keepAlive: true,
+     keepAliveMsecs: 60000
+ });
+
+// 每次请求结束之后，都会再发起一次请求
+// doReq每调用一次只会触发2次请求
+ function doReq(again, iter) {
+     let request = http.request({
+         hostname: '192.168.1.10',
+         port: 3333,
+         agent:agent
+     }, (res) => {
+         console.log(`${new Date().valueOf()} ${iter} ${again} Headers: ${JSON.stringify(res.headers)}`);
+         console.log(request.socket.localPort);
+         // 设置解析响应的编码格式
+         res.setEncoding('utf8');
+         // 接收响应
+         res.on('data', (chunk) => {
+             console.log(`${new Date().valueOf()} ${iter} ${again} Body: ${chunk}`);
+         });
+         if (again) doReq(false, iter);
+     });
+     // 发起请求
+     request.end();
+ }
+
+ for (let i = 0; i < 3; i++) {
+     doReq(true, i);
+ }
+ ```
+
+ 套接字复用的时序如下
+
+ ![keep-alive.png](./keep-alive.png)
+
+#### 2. Expect头
+
+  如果客户端在发送POST请求之前，由于传输的数据量比较大，期望向服务器确认请求是否能被处理；这种情况下，可以先发送一个包含头Expect:100-continue的http请求。如果服务器能处理此请求，则返回响应状态码100（Continue）；否则，返回417（Expectation Failed）。默认情况下，Node.js会自动响应状态码100；同时，http.Server会触发事件checkContinue和checkExpectation来方便我们做特殊处理。具体规则是：当服务器收到头字段Expect时：如果其值为100-continue，会触发checkContinue事件，默认行为是返回100；如果值为其它，会触发checkExpectation事件，默认行为是返回417。
+
+  例如，我们通过curl发送HTTP请求：
+
+  ``` bash
+  curl -vs --header "Expect:100-continue" http://localhost:3333
+  ```
+
+  交互过程如下
+
+  ```
+  > GET / HTTP/1.1
+  > Host: localhost:3333
+  > User-Agent: curl/7.49.1
+  > Accept: */*
+  > Expect:100-continue
+  >
+  < HTTP/1.1 100 Continue
+  < HTTP/1.1 200 OK
+  < Date: Mon, 03 Apr 2017 14:15:47 GMT
+  < Connection: keep-alive
+  < Content-Length: 11
+  <
+  ```
+
+  我们接收到2个响应，分别是状态码100和200。前一个是Node.js的默认行为，后一个是应用程序代码行为。
+
+#### 3. HTTP代理
+
+在实际开发时，用到http代理的机会还是挺多的，比如，测试说线上出bug了，触屏版页面显示有问题；我们一般第一时间会去看api返回是否正常，这个时候在手机上设置好代理就能轻松捕获HTTP请求了。老牌的代理工具有fiddler，charles。其实，nodejs下也有，例如[node-http-proxy](https://github.com/nodejitsu/node-http-proxy)，[anyproxy](https://github.com/alibaba/anyproxy)。基本思路是监听request事件，当客户端与代理建立HTTP连接之后，代理会向真正请求的服务器发起连接，然后把两个套接字的流绑在一起。我们可以实现一个简单的代理服务器：
+
+```javascript
+var http = require('http');
+var url = require('url');
+
+http.createServer((req, res) => {
+    // request回调函数
+    console.log(`proxy request: ${req.url}`);
+    var urlObj = url.parse(req.url);
+    var options = {
+        hostname: urlObj.hostname,
+        port: urlObj.port || 80,
+        path: urlObj.path,
+        method: req.method,
+        headers: req.headers
+    };
+    // 向目标服务器发起请求
+    var proxyRequest = http.request(options, (proxyResponse) => {
+        // 把目标服务器的响应返回给客户端
+        res.writeHead(proxyResponse.statusCode, proxyResponse.headers);
+        proxyResponse.pipe(res);
+    }).on('error', () => {
+        res.end();
+    });
+    // 把客户端请求数据转给中间人请求
+    req.pipe(proxyRequest);
+}).listen(8089, '0.0.0.0');
+```
+
+验证下是否真的起作用，curl通过代理服务器访问我们的“hello world”版Node.js服务器：
+
+```bash
+curl -x http://192.168.132.136:8089 http://localhost:3333/
+```
+
+### 优化策略
+Node.js在实现HTTP服务器时，除了利用高性能的http-parser，自身也做了些性能优化。
+#### 1. http\_parser对象缓存池
+
+http-parser对象处理完一个请求之后不会被立即释放，而是被放入缓存池（/lib/internal/freelist），最多缓存1000个http-parser对象。
+
+#### 2. 预设HTTP头总数
+
+HTTP协议规范并没有限定可以传输的HTTP头总数上限，http-parser为了避免动态分配内存，设定上限默认值是32。其他web服务器实现也有类似设置；例如，apache能处理的HTTP请求头默认上限（LimitRequestFields）是100。如果请求消息中头字段真超过了32个，Node.js也能处理，它会把已经解析的头字段通过事件kOnHeaders保存到JavaScript这边然后继续解析。 如果头字段不超过32个，http-parser会直接处理完并触发on\_headers\_complete一次性传递所有头字段；所以我们在利用Node.js作为web服务器时，应尽量把头字段控制在32个之内。
+
+#### 3. 过载保护
+
+理论上，Node.js允许的同时连接数只与进程可以打开的文件描述符上限有关。但是随着连接数越来越多，占用的系统资源也越来越多，很有可能连正常的服务都无法保证，甚至可能拖垮整个系统。这时，我们可以设置http.Server的maxConnections，如果当前并发量大于服务器的处理能力，则服务器会自动关闭连接。另外，也可以设置socket的超时时间为可接受的最长响应时间。
+
+### 性能实测
+为了简单分析下Node.js引入的开销，现在基于libuv和http\_parser编写一个纯C的HTTP服务器。基本思路是，在默认事件循环队列上监听指定TCP端口；如果该端口上有请求到达，会在队列上插入一个一个的任务；当这些任务被消费时，会执行connection\_cb。见核心代码片段：
 
 ```c
-int uv_read_start(uv_stream_t* stream, uv_alloc_cb alloc_cb, uv_read_cb read_cb)
+int main() {
+    // 初始化uv事件循环
+    loop = uv_default_loop();
+    uv_tcp_t server;
+    struct sockaddr_in addr;
+    // 指定服务器监听地址与端口
+    uv_ip4_addr("192.168.132.136", 3333, &addr);
+
+    // 初始化TCP服务器，并与默认事件循环绑定
+    uv_tcp_init(loop, &server);
+    // 服务器端口绑定
+    uv_tcp_bind(&server, (const struct sockaddr*)&addr, 0);
+    // 指定连接处理回调函数connection_cb
+    // 256为TCP等待队列长度
+    int r = uv_listen((uv_stream_t*)&server, 256, connection_cb);
+
+    // 开始处理默认时间循环上的消息
+    // 如果TCP报错，事件循环也会自动退出
+    return uv_run(loop, UV_RUN_DEFAULT);
+}
 ```
 
+connection\_cb调用uv\_accept会负责与发起请求的客户端实际建立套接字，并注册流操作回调函数read\_cb：
 
-
-涉及到的类图如下：
-
-![class-diagram](./3.png)
-
-
-IPC channel实现细节？
-windows named pipe / UNIX domain socket
-消息通信的格式
-
-为什么要有handleConversion？
-在非托管句柄对象和JavaScript中的TCP对象之间互转。
-
-message字段分析
-
-|名称|描述|
-|-----------------|------------|
-|cmd|取值：NODE\_HANDLE、NODE_HANDLE_ACK、NODE_CLUSTER|
-|type|取值：net.Socket、net.Server、net.Native、dgram.Socket、dgram.Native|
-|msg||
-
-## 进程终止
-
-当我们运行Node.js主从服务器代码时，这实际上会额外生成与CPU核数相同的从进程数。当我们按住ctrl+c终止主进程时，从进程也自动退出了。这是怎么回事？
-通过Process Explorer我们发现，主从进程属于同一个进程组，并且主进程时改组的首领进程（process group leader）。如果我们希望从进程完全独立于主进程运行，可以指定child\_process.spawn的第三个参数 **detached: true** 。更进一步地说，uv\_spawn的参数options（类型为uv\_process\_options\_t），其flags属性可以指定为UV_PROCESS_DETACHED，创建的子进程就会成为一个新进程组的首领，当父进程退出时，它还能继续运行。
-注意，调用cluster.fork时，我们并不能指定detached选项，因此，当主进程退出时，从进程也会自动退出。并且大部分情况下我们也确实希望如此。
-
-# 主从进程模型
-
-handle是具体怎么处理的？
-
-queryServer具体做了什么？
-master会注册worker进程的internalMessage消息；如果hanles中没有相应的key，则创建handle（RoundRobinHandle/SharedHandle）。
-注意，masterInit和workerInit都定义了变量handles
-
-问题：为什么worker可以监听同一端口？
-因为在net.Server的方法listen中，如果是master，则执行正常的监听流程；如果是worker进程，则会调用cluster.\_getServer，该方法实际上会向自身进程发起消息queryServer，而不是真正监听端口。
-参考masterInit中send方法：
-function send(worker, message, handle, cb) markdown{
-  return sendHelper(worker.process, message, handle, cb);
+```c
+void connection_cb(uv_stream_t* server, int status) {
+    uv_tcp_t* client = (uv_tcp_t*)malloc(sizeof(uv_tcp_t));
+    uv_tcp_init(loop, client);
+    // 与客户端建立套接字
+    uv_accept(server, (uv_stream_t*)client);
+    uv_read_start((uv_stream_t*)client, alloc_buffer, read_cb);
 }
+```
 
-参见workerInit中sender方法：
-function send(message, cb) {
-  return sendHelper(process, message, null, cb);
+上文中read\_cb用于读取客户端请求数据，并发送响应数据：
+
+```c
+void read_cb(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
+    if (nread > 0) {
+        memcpy(reqBuf + bufEnd, buf->base, nread);
+        bufEnd += nread;
+        free(buf->base);
+        // 验证TCP请求数据是否是合法的HTTP报文
+        http_parser_execute(parser, &settings, reqBuf, bufEnd);
+        uv_write_t* req = (uv_write_t*)malloc(sizeof(uv_write_t));
+        uv_buf_t* response = malloc(sizeof(uv_buf_t));
+        // 响应HTTP报文
+        response->base = "HTTP/1.1 200 OK\r\nConnection:close\r\nContent-Length:11\r\n\r\nhello world\r\n\r\n";
+        response->len = strlen(response->base);
+        uv_write(req, stream, response, 1, write_cb);
+    } else if (nread == UV_EOF) {
+        uv_close((uv_handle_t*)stream, close_cb);
+    }
 }
+```
 
-问题，如果标识当前进程是master还是worker？
-通过process.env.NODE\_UNIQUE_ID来检测当前进程是否为worker；否则，就是master。在调用child_process.fork时，可以指定进程启动时的环境变量。
+全部源码请参见[simple HTTP server](https://github.com/Hujiang-FE/simple-http-server)。我们使用[apache benchmark](https://httpd.apache.org/docs/2.4/programs/ab.html)来做压力测试：并发数为5000，总请求数为100000。
 
-如何高效利用服务器CPU，是web应用设计的目标之一。具体是指：
-1. 有效利用多核
-2. 提高CPU处理实际业务代码的时间占比，避免线程调度、上下文切换、垃圾回收等占用过多CPU资源
+```bash
+ab -c 5000 -n 100000 http://192.168.132.136:3333/
+```
 
-handle是如何具体发生作用的
+测试结果如下： **0.8秒（C） vs&nbsp;&nbsp;5秒（Node.js）**
 
-真正的句柄保存在RoundRobinHandle/SharedHandle中的handle属性上。
-RoundRobinHandle：
-master进程在创建它时，通过net.createServer初始化this.server。一旦server完成监听（listen）调用，就会把this.handle实际指向this.server.\_handle，然后销毁this.server。之后，所有与绑定端口的交互都通过this.handle完成。
+![overview.png](./overview.png)
 
-RoundRobinHandle.prototype.add的参数send
-有传递3个参数：err，reply, handle
+我们再看看内存占用，**0.6MB（C） vs&nbsp;&nbsp;51MB（Node.js）**
 
-对于每一个监听端口，都有唯一的一个RoundRobinHandle实例，所有worker进程都会被添加到它里面，保存在this.all里面。this.all是（worker.id，worker)的键值对。
-this.handles是所有当前激活的连接套接字句柄，需要把它们分发给空闲的worker进程去处理。
-当master进程监听端口完成之后，会调用this.handoff，如果当前没有客户端连接该端口，则把worker实例加入this.free中；如果有，则发送消息newconn。worker会不断调用handoff从this.handles中取待处理的连接请求，直到worker进程自己退出或者this.handles为空。如果当前没有待处理的连接请求，在worker把自己加到this.free列表中。如果worker没有成功处理某个连接请求，则再次把该连接分配给其他worker。
-master下后面的连接分发是通过this.handle.onconnection回调完成，实际调用this.distribute。
+![mem.png](./mem.png)
 
-# 怎么确保服务一直可用？相关日志分析，了解进程管理细节
+Node.js虽然引入了一些开销，但是从代码实现行数上确实要简洁很多。
 
-## 开机启动
-systemd&upstart
-
-## 进程的调试
-
-实现相关的所有文件：
-## child_process.js
-
-原生的spawn_sync是进程操作的同步版本。
-
-## cluster.js
-
-Worker对象是对process对象的包装，SharedHandle包含了一个套接字句柄，也包含了共享该句柄的所有Worker对象。
-Worker公布的方法：
-state：online、listening，
-id，
-process - 指向进程对象，
-suicide属性 - 在断开连接之后是否自动退出，
-kill - 也就是调用destroy，
-send - 调用process的sender方法，
-isDead - exitCode或signalCode非空，
-isConnected - connected属性，
-disconnect - 在masterInit中被添加，
-destroy - 在masterInit中被添加
-
-
-SharedHandle的重要属性：
-只有当schedulingPolicy没有显式指定为rr时，或者对于udp协议族时才被使用
-key - 唯一标识符，
-workers - 访问handle的所有worker，
-handle - 指向共享的套接字句柄，通过dgram.\_createSocketHandle或net.\_createServerHandle创建，
-errno，
-add - 添加worker，
-remove - 删除worker。
-
-RoundRobinHandle：
-不使用SharedHandle之外，也是主要的形式；也就是经典的主从模式，master接受连接，以rr的方式在worker中处理。
-key - 唯一标识符，
-all - 是所有关联的worker集合，以worker.id作为集合，
-free - 所有释放掉的worker列表，
-handles - 是服务器套接字的句柄，
-handle - 与handles什么关系，
-server - 通过net.createServer创建，
-add -，
-remove - ，
-distribute - 负责把handle分发到free列表中，
-handleoff - 执行具体的分发，向worker.process发起消息{act: 'newconn', key: this.key}。
-
-接下来最重要的就是masterInit和workerInit
-masterInit：
-对cluster添加了方法：setupMaster、fork、disconnect
-
-workerInit：
-对cluster添加了方法：\_setupWorker、\_getServer
-对Worker添加了方法：disconnect、destroy
-
-内部消息的act：
-online、queryServer、listening、exitedAfterDisconnect、close
-newconn、disconnect
-
-在实际调用shared或rr时，是根据handle是否为空。
-shared；共享监听套接字
-rr：master在多个worker之间分发handle
-
-## internal/child_process.js
-
-uv也提供了对进程创建的封装
-ChildProcess是一个JavaScript对象，是内部对象，它的_handle指向Process对象。
-Process是C++代码通过process_wrap公布给js的对象
-ChildProcess的进程相关的方法比如spawn是调用_handle上对应的方法，例如spawn，kill，ref，unref。另外，在调用spawn时，需要建立父子进程之间的管道。
-
-child_process是公布的api，对ChildProcess又做了一层封装。
-
-## internal/cluster.js
+更多关于Node.js的技术内容，请关注沪江技术学院微信公众号。

@@ -143,3 +143,73 @@ master下后面的连接分发是通过this.handle.onconnection回调完成，�
 systemd&upstart
 
 ## 进程的调试
+
+实现相关的所有文件：
+## child_process.js
+
+原生的spawn_sync是进程操作的同步版本。
+
+## cluster.js
+
+Worker对象是对process对象的包装，SharedHandle包含了一个套接字句柄，也包含了共享该句柄的所有Worker对象。
+Worker公布的方法：
+state：online、listening，
+id，
+process - 指向进程对象，
+suicide属性 - 在断开连接之后是否自动退出，
+kill - 也就是调用destroy，
+send - 调用process的sender方法，
+isDead - exitCode或signalCode非空，
+isConnected - connected属性，
+disconnect - 在masterInit中被添加，
+destroy - 在masterInit中被添加
+
+
+SharedHandle的重要属性：
+只有当schedulingPolicy没有显式指定为rr时，或者对于udp协议族时才被使用
+key - 唯一标识符，
+workers - 访问handle的所有worker，
+handle - 指向共享的套接字句柄，通过dgram.\_createSocketHandle或net.\_createServerHandle创建，
+errno，
+add - 添加worker，
+remove - 删除worker。
+
+RoundRobinHandle：
+不使用SharedHandle之外，也是主要的形式；也就是经典的主从模式，master接受连接，以rr的方式在worker中处理。
+key - 唯一标识符，
+all - 是所有关联的worker集合，以worker.id作为集合，
+free - 所有释放掉的worker列表，
+handles - 是服务器套接字的句柄，
+handle - 与handles什么关系，
+server - 通过net.createServer创建，
+add -，
+remove - ，
+distribute - 负责把handle分发到free列表中，
+handleoff - 执行具体的分发，向worker.process发起消息{act: 'newconn', key: this.key}。
+
+接下来最重要的就是masterInit和workerInit
+masterInit：
+对cluster添加了方法：setupMaster、fork、disconnect
+
+workerInit：
+对cluster添加了方法：\_setupWorker、\_getServer
+对Worker添加了方法：disconnect、destroy
+
+内部消息的act：
+online、queryServer、listening、exitedAfterDisconnect、close
+newconn、disconnect
+
+在实际调用shared或rr时，是根据handle是否为空。
+shared；共享监听套接字
+rr：master在多个worker之间分发handle
+
+## internal/child_process.js
+
+uv也提供了对进程创建的封装
+ChildProcess是一个JavaScript对象，是内部对象，它的_handle指向Process对象。
+Process是C++代码通过process_wrap公布给js的对象
+ChildProcess的进程相关的方法比如spawn是调用_handle上对应的方法，例如spawn，kill，ref，unref。另外，在调用spawn时，需要建立父子进程之间的管道。
+
+child_process是公布的api，对ChildProcess又做了一层封装。
+
+## internal/cluster.js

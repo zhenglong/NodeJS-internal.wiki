@@ -17,7 +17,7 @@ require('http').createServer((req, res) => {
 #### createServer([requestListener])
 
 createServer创建了http.Server对象，它继承自net.Server。事实上，HTTP协议确实是基于TCP协议实现的。createServer的可选参数requestListener用于监听request事件；另外，它也监听connection事件，只不过回调函数是http.Server自己实现的。然后调用listen让http.Server对象在端口3333上监听连接请求并最终创建TCP对象，由tcp\_wrap.h实现。最后会调用TCP对象的listen方法，这才真正在指定端口开始提供服务。我们来看看涉及到的所有JavaScript对象：
-![class-diagram.png](./class-diagram1.png)
+![class-diagram.png](https://github.com/zhenglong/NodeJS-internal/blob/master/2-class-diagram1.png?raw=true)
 
 涉及到的C++类大多只是对libuv做了一层包装并公布给JavaScript，所以不在这里特别列出。我们有必要提一下[http-parser](https://github.com/nodejs/http-parser)，它是用来解析http请求/响应消息的，本身十分高效：没有任何系统调用，没有内存分配操作，纯C实现。
 
@@ -55,7 +55,7 @@ void TCPWrap::Listen(const FunctionCallbackInfo<Value>& args) {
 
 上文提到的clientHandle实际上是uv\_accept的第二个参数，指服务当前连接的套接字文件描述符。net.Server的字段 *\_handle* 会在JavaScript侧存储该字段。最后我们上一张流程图：
 
-![connection.png](./connection1.png)
+![connection.png](https://github.com/zhenglong/NodeJS-internal/blob/master/2-connection1.png?raw=true)
 
 #### request事件
 connection事件的回调函数connectionListener（lib/\_http\_server.js）中，首先获取http-parser对象，设置parser.onIncoming回调（马上会用到）。当连接套接字有数据到达时，调用http-parser.execute方法。http-parser在解析过程中会触发如下回调函数：
@@ -79,7 +79,7 @@ on\_message\_complete：解析工作结束
 Node.js中Parser类是对http-parser的包装，它会注册上面所有的回调函数。同时，暴露给JavaScript5个事件：
 kOnHeaders，kOnHeadersComplete，kOnBody，kOnMessageComplete，kOnExecute。在lib/\_http\_common.js中监听了这些事件。其中，当需要强制把头字段回传到JavaScript时会触发kOnHeaders；例如，头字段个数超过32，或者解析结束时仍然有头字段没有回传给JavaScript。当调用完http\_parser\_execute后触发kOnExecute。kOnHeadersComplete事件触发时，会调用parser的onIncoming回调函数。仅仅HTTP头解析完成之后，就会触发request事件。执行流程如下：
 
-![request.png](./request1.png)
+![request.png](https://github.com/zhenglong/NodeJS-internal/blob/master/2-request1.png?raw=true)
 
 #### 总结
 说了那么多，其实仍然离不开最基础的套接字编程步骤，对于服务器端依次是：create、bind，listen、accept和close。客户端会经历create、bind、connect和close。想了解更多套接字编程的同学可以参考《UNIX网络编程》。
@@ -149,7 +149,7 @@ kOnHeaders，kOnHeadersComplete，kOnBody，kOnMessageComplete，kOnExecute。�
 
  套接字复用的时序如下
 
- ![keep-alive.png](./keep-alive.png)
+ ![keep-alive.png](https://github.com/zhenglong/NodeJS-internal/blob/master/2-keep-alive.png?raw=true)
 
 #### 2. Expect头
 
@@ -300,11 +300,11 @@ ab -c 5000 -n 100000 http://192.168.132.136:3333/
 
 测试结果如下： **0.8秒（C） vs&nbsp;&nbsp;5秒（Node.js）**
 
-![overview.png](./overview.png)
+![overview.png](https://github.com/zhenglong/NodeJS-internal/blob/master/2-overview.png?raw=true)
 
 我们再看看内存占用，**0.6MB（C） vs&nbsp;&nbsp;51MB（Node.js）**
 
-![mem.png](./mem.png)
+![mem.png](https://github.com/zhenglong/NodeJS-internal/blob/master/2-mem.png?raw=true)
 
 Node.js虽然引入了一些开销，但是从代码实现行数上确实要简洁很多。
 

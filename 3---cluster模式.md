@@ -18,7 +18,7 @@ if (cluster.isMaster) {
 ```
 主从模型包含一个主进程（master）和多个从进程（worker），主进程负责接收连接请求，以及把单个的请求任务分发给从进程处理；从进程的任务就是不停响应用户请求，直至进入等待状态。如图3-1所示。
 
-![1.png](./1.png)
+![1.png](https://github.com/zhenglong/NodeJS-internal/blob/master/3-1.PNG?raw=true)
 
 围绕这段代码，本文希望讲述清楚几个关键问题：
 1. 从进程是如何被创建出来的；
@@ -72,7 +72,7 @@ int uv_read_start(uv_stream_t* stream, uv_alloc_cb alloc_cb, uv_read_cb read_cb)
 
 涉及到的类图如下：
 
-![class-diagram](./3.png)
+![class-diagram](https://github.com/zhenglong/NodeJS-internal/blob/master/3-3.PNG?raw=true)
 
 
 IPC channel实现细节？

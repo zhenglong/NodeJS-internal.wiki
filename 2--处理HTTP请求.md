@@ -307,5 +307,3 @@ ab -c 5000 -n 100000 http://192.168.132.136:3333/
 ![mem.png](https://github.com/zhenglong/NodeJS-internal/blob/master/2-mem.png?raw=true)
 
 Node.js虽然引入了一些开销，但是从代码实现行数上确实要简洁很多。
-
-更多关于Node.js的技术内容，请关注沪江技术学院微信公众号。

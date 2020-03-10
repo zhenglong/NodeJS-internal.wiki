@@ -1,0 +1,89 @@
+在构建JavaScript语法树时，如果简单一点，可以利用flex/lex做词法分析，然后使用bison/yacc做语法分析生成语法树。也可以利用antrl验证自己对JavaScript词法的精确理解。
+例如，我们想要分析下列代码：
+```javascript
+var a = 0;
+var aa = 11;
+var aaa = 222;
+```
+为了让问题简单一点，我们使用antrl来进行语法分析，可以使用语法规则：
+```
+grammar js;
+program: statement+;
+Id: [a-z]+;
+numberLiteral: PositiveNumber;
+varIdent: 'var';
+statement: varIdent Id '=' numberLiteral ';';
+PositiveNumber: DigitLiteral;
+fragment DigitLiteral: '0' | [1-9][0-9]*;
+WS     : [ \r\t\n]+    -> skip ;
+```
+
+运行命令：
+```
+antlr4 -Dlanguage=JavaScript js.g4
+```
+
+这会生成对应的词法分析类、语法分析类以及语法分析过程中的监听类（listener）。一般可通过两种方式去访问AST，除了自动生成的监听类，还可以使用visitor。示例代码如下：
+```javascript
+var antlr4 = require('antlr4/index');
+var ECMAScriptLexer = require('./jsLexer').jsLexer;
+var ECMAScriptParser = require('./jsParser').jsParser;
+var inputStream = new antlr4.InputStream("var foo = 0;var bar = 2;var hello = 33;");
+var lexer = new ECMAScriptLexer(inputStream);
+var tokens = new antlr4.CommonTokenStream(lexer);
+var parser = new ECMAScriptParser(tokens);
+parser.buildParseTrees = true;
+var tree = parser.program();
+class Visitor {
+  visitChildren(ctx) {
+    if (!ctx) {
+      return;
+    }
+    if (ctx.children) {
+      return ctx.children.map(child => {
+        if (child.children && child.children.length != 0) {
+          return child.accept(this);
+        } else {
+          return child.getText();
+        }
+      });
+    }
+  }
+}
+var res = tree.accept(new Visitor());
+console.log(JSON.stringify(res));
+```
+
+运行结果：
+```
+[[["var"],"foo","=",["0"],";"],[["var"],"bar","=",["2"],";"],[["var"],"hello","=",["33"],";"]]
+```
+
+很简单对吧？根本原因是，antrl彻底把我们跟编译原理隔绝开啦。有兴趣的同学可以继续深入，NFA，DFA，LL(k)，LL(*)，GLR，LALR，CFG，BNF了解下。另外，大部分的基本原理其实很容易理解，但是一旦问题的量级上去，解决难度会呈指数上升，JavaScript完整语法规则中statement规则（解析语句）了解下：
+
+
+当阅读到这儿时，我希望让亲爱的读者意识到，其实在工作中如果需要利用AST，真心不难，胆子大一点相信自己没问题！现有工具已经帮我们处理掉大部分晦涩难懂的东西啦。
+
+玩耍时间结束，该真正剖析V8实现AST的时候了。当然，V8在解释执行JavaScript时也遵从那些基本的原理。其中scanner用于词法分析成token，然后又有PreParser预解析，Parser解析，最后生成AST。那么问题来了，V8为什么不直接使用现有工具用来生成AST呢？带着这个问题，我们会观察V8实现中的一些有趣点，最终尝试给出该问题的答案。
+
+	1. 压缩代码量
+	查看工具生成的解析代码量
+	当我们根据ECMAScript.g4生成词法/语法分析器时，仅仅这两个文件的总代码量就将近1万行（针对JavaScript目标语言）。但是，V8通过手动构建词法/语法解析，parsing子目录下核心代码量仅仅大约5500行。虽然这种比较不是很严格，但是我们可以通过分析代码细节，找到一些端倪。
+	1.1 token常量的定义
+	在JavaScript中，有很多token常量，比如运算符、关键字、属性访问符等。所有token定义在宏TOKEN_LIST中，具体如下：
+	#define TOKEN_LIST(T, K)
+	其中T代表非关键字token定义，K代表关键字token定义。每个token定义包含3类信息：
+	name - 对应符号名称，为数值类型
+	string - 对应句法字符串
+	precedence - 优先级
+	
+	2. 内存分配优化
+	Zone
+	3. 解析
+	比如符号<，正常作为运算符时，可能情况为<、<=、<<、<<=。但是，如果JavaScript内嵌在HTML文档中时，<!--也是合法的，它代表注释。
+	4. 预解析
+	PreParser
+	5. AST需要包含特定信息
+	不同工具生成的AST对比
+	6. 性能优化
+	通过gperf生成关键字的hash，并且它保证不会存在哈希冲突，极大提升关键字比较效率。

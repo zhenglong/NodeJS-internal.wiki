@@ -69,15 +69,26 @@ console.log(JSON.stringify(res));
 1. 压缩代码量
 查看工具生成的解析代码量
   当我们根据ECMAScript.g4生成词法/语法分析器时，仅仅这两个文件的总代码量就将近1万行（针对JavaScript目标语言）。但是，V8通过手动构建词法/语法解析，parsing子目录下核心代码量仅仅大约5500行。虽然这种比较不是很严格，但是我们可以通过分析代码细节，找到一些端倪。
-  1.1 token常量的定义
-  在JavaScript中，有很多token常量，比如运算符、关键字、属性访问符等。所有token定义在宏TOKEN_LIST中，具体如下：
-  #define TOKEN_LIST(T, K)
-  其中T代表非关键字token定义，K代表关键字token定义。每个token定义包含3类信息：
-  name - 对应符号名称，为数值类型
+
+1.1 token常量的定义
+在JavaScript中，有很多token常量，比如运算符、关键字、属性访问符等。所有token定义在宏TOKEN_LIST中，具体如下：
+#define TOKEN_LIST(T, K)
+其中T代表非关键字token定义，K代表关键字token定义。每个token定义包含3类信息：
+name - 对应符号名称，为数值类型
 string - 对应句法字符串
 precedence - 优先级
-	
+例如，定义左中括号：
+T(LBRACK, "[", 0)
+当我们需要为符号名称赋值时，可以这么做：
+```c
+#define T(name, string, precedence) name,
+enum Value : unit8_t { TOKEN_LIST(T, T) NUM_TOKENS };
+#undefine T
+```
+这么处理其实非常巧妙，它利用编译器自动对枚举类型赋值这一特性设置符号名称的数值，同时符号总数也能在编译时计算。
+
 2. 内存分配优化
+对于句法token的识别，所有扫描器的基本思路都差不多，就是把一个一个字符聚合成一些最原始的有有意义的小片段，比如关键字、名称、数字、字符串以及操作符，并且记住每个token的位置信息（解析出错时有用），还会去除一些注释块以及对语法解析无效的字符。但是，V8对解析生成的token做了优化，它只保存三个token：current、next、next_next。而antlr4为了灵活性，既支持token往前看、往后看，还可以随机看，所以它需要把所有token都存下来。
 Zone
 3. 解析
 比如符号<，正常作为运算符时，可能情况为<、<=、<<、<<=。但是，如果JavaScript内嵌在HTML文档中时，<!--也是合法的，它代表注释。
@@ -86,4 +97,8 @@ PreParser
 5. AST需要包含特定信息
 不同工具生成的AST对比
 6. 性能优化
-通过gperf生成关键字的hash，并且它保证不会存在哈希冲突，极大提升关键字比较效率。
+
+通过gperf生成关键字的hash，并且它保证不会存在哈希冲突，极大提升关键字比较效率。gperf号称完美哈希，那可能会有人问，难道世间真存在这样的hash函数能完全避免冲突？答案当然是否定的！但是，如果我们知道了所有待哈希的字符串集合，完美哈希的确存在。如果对“ minimal perfect hash function”感到好奇，可以参考gperf的开发文档。
+
+
+

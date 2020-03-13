@@ -92,10 +92,14 @@ enum Value : unit8_t { TOKEN_LIST(T, T) NUM_TOKENS };
 对于句法token的识别，所有扫描器的基本思路都差不多，就是把一个一个字符聚合成一些最原始的有有意义的小片段，比如关键字、名称、数字、字符串以及操作符，并且记住每个token的位置信息（解析出错时有用），还会去除一些注释块以及对语法解析无效的字符。但是，V8对解析生成的token做了优化，它只保存三个token：current、next、next_next。而antlr4为了灵活性，既支持token往前看、往后看，还可以随机看，所以它需要把所有token都存下来。
 
 Zone
-ZoneObject重载了new操作符，以便在Zone上分配内存。AstNodeFactory用于创建AstNode对象，它初始化时，会包含一个专有Zone。这样的话，由AstNodeFactory创建的AstNode都由同一个Zone管理。其实，AstNode是ZoneObject的子类。这里面有一个技术点，叫non-allocating placement allocation functions。也就是在调用new创建对象时，并不会重新分配内存，而是在指定的内存地址处直接初始化对象。new的函数签名如下：
+ZoneObject重载了new操作符，以便在Zone上分配内存。AstNodeFactory用于创建AstNode对象，它初始化时，会包含一个专有Zone。这样的话，由AstNodeFactory创建的AstNode都由同一个Zone管理。其实，AstNode是ZoneObject的子类。这里面有一个技术点，叫user-defined placement allocation functions。也就是在调用new创建对象时，并不会重新分配内存，而是在指定的内存地址处直接初始化对象。new的函数签名如下：
 ```c++
-void* operator new  ( std::size_t count, void* ptr );
-void* operator new[]( std::size_t count, void* ptr );
+void* operator new  ( std::size_t count, user-defined-args... );
+void* operator new[]( std::size_t count, user-defined-args... );
+void* operator new  ( std::size_t count,
+                      std::align_val_t al, user-defined-args... ); // (since C++17)
+void* operator new[]( std::size_t count,
+                      std::align_val_t al, user-defined-args... ); // (since C++17)
 ```
 一细查，发现C++的内存分配函数远比经常使用的要复杂，最常用的形式：
 ```C++
@@ -105,7 +109,7 @@ void* operator new[]( std::size_t count );
 void* operator new  ( std::size_t count, std::align_val_t al ); // (since C++17)
 void* operator new[]( std::size_t count, std::align_val_t al ); // (since C++17)
 ```
-还有replaceable non-throwing allocation functions、user-defined placement allocation functions、class-specific allocation functions以及class-specific placement allocation functions。
+还有replaceable non-throwing allocation functions、non-allocating placement allocation functions、class-specific allocation functions以及class-specific placement allocation functions。
 
 3. 解析
 比如符号<，正常作为运算符时，可能情况为<、<=、<<、<<=。但是，如果JavaScript内嵌在HTML文档中时，<!--也是合法的，它代表注释。
@@ -116,5 +120,4 @@ PreParser
 6. 性能优化
 
 通过gperf生成关键字的hash，并且它保证不会存在哈希冲突，极大提升关键字比较效率。gperf号称完美哈希，那可能会有人问，难道世间真存在这样的hash函数能完全避免冲突？答案当然是否定的！但是，如果我们知道了所有待哈希的字符串集合，完美哈希的确存在。如果对“ minimal perfect hash function”感到好奇，可以参考gperf的开发文档。
-
 

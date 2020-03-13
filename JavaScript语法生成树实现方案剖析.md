@@ -110,6 +110,7 @@ void* operator new  ( std::size_t count, std::align_val_t al ); // (since C++17)
 void* operator new[]( std::size_t count, std::align_val_t al ); // (since C++17)
 ```
 还有replaceable non-throwing allocation functions、non-allocating placement allocation functions、class-specific allocation functions以及class-specific placement allocation functions。
+Zone通过AccountingAllocator进行内存占用量进行统计，Zone利用单链表管理内存块，每一个单链表节点叫做Segment。Segment最小8KB，最大32KB。每个Zone最多占用256MB。Zone的内存分配策略是，一开始至少分配8KB，如果内存不足会以指数级快速增长到64KB，之后内存不足时，以32KB线性增长。但是，如果强行分配超过32KB的空间，怎么办？只要内存占用量没有达到阈值，则根据请求size精确分配内存；否则，请求会失败。
 
 3. 解析
 比如符号<，正常作为运算符时，可能情况为<、<=、<<、<<=。但是，如果JavaScript内嵌在HTML文档中时，<!--也是合法的，它代表注释。

@@ -67,6 +67,7 @@ console.log(JSON.stringify(res));
 玩耍时间结束，该真正剖析V8实现AST的时候了。当然，V8在解释执行JavaScript时也遵从那些基本的原理。其中scanner用于词法分析成token，然后又有PreParser预解析，Parser解析，最后生成AST。那么问题来了，V8为什么不直接使用现有工具用来生成AST呢？带着这个问题，我们会观察V8实现中的一些有趣点，最终尝试给出该问题的答案。
 
 1. 压缩代码量
+
   当我们根据ECMAScript.g4生成词法/语法分析器时，仅仅这两个文件的总代码量就将近1万行（针对JavaScript目标语言）。但是，V8通过手动构建词法/语法解析，parsing子目录下核心代码量仅仅大约5500行。虽然这种比较不是很严格，但是我们可以通过分析代码细节，找到一些端倪。
 
 1.1 token常量的定义
@@ -132,6 +133,8 @@ void* operator new[]( std::size_t count, std::align_val_t al ); // (since C++17)
 还有replaceable non-throwing allocation functions、non-allocating placement allocation functions、class-specific allocation functions以及class-specific placement allocation functions。
 Zone通过AccountingAllocator进行内存占用量进行统计，Zone利用单链表管理内存块，每一个单链表节点叫做Segment。Segment最小8KB，最大32KB。每个Zone最多占用256MB。Zone的内存分配策略是，一开始至少分配8KB，如果内存不足会以指数级快速增长到64KB，之后内存不足时，以32KB线性增长。但是，如果强行分配超过32KB的空间，怎么办？只要内存占用量没有达到阈值，则根据请求size精确分配内存；否则，请求会失败。
 
+另外，Scope也是通过Zone进行管理的，我们会在后面详细介绍它。
+
 3. 解析
 
 比如符号<，正常作为运算符时，可能情况为<、<=、<<、<<=。但是，如果JavaScript内嵌在HTML文档中时，<!--也是合法的，它代表注释。
@@ -153,3 +156,62 @@ PreParser
 6.2 控制是否在主线程解析js代码
 
 parsing_on_main_thread_
+
+
+接下来，我们来分析一下ParseBase执行"纯"解析的流程。
+
+BlockState - 
+FunctionState - 继承自BlockState，
+
+如下场景会生成新的Scope：类、eval、函数、模块、脚本、catch子块、代码块、with。Scope的字段ScopeType标示其类型，定义如下：
+
+```C++
+enum ScopeType : uint8_t {
+  CLASS_SCOPE,     // The scope introduced by a class.
+  EVAL_SCOPE,      // The top-level scope for an eval source.
+  FUNCTION_SCOPE,  // The top-level scope for a function.
+  MODULE_SCOPE,    // The scope introduced by a module literal
+  SCRIPT_SCOPE,    // The top-level scope for a script or a top-level eval.
+  CATCH_SCOPE,     // The scope introduced by catch.
+  BLOCK_SCOPE,     // The scope introduced by a new block.
+  WITH_SCOPE       // The scope introduced by with.
+};
+```
+
+Scope的关键字段如下：
+
+```C++
+class V8_EXPORT_PRIVATE Scope : public NON_EXPORTED_BASE(ZoneObject) {
+    // Scope树形结构
+    Scope* outer_scope_;
+    Scope* inner_scope_;
+    Scope* sibling_;
+
+    // Scope内的变量声明
+    VariableMap variables_;
+    base::ThreadedList<Variable> locals_;
+}
+```
+其中，variables_是变量名和其对应Variable对象之间的键值对，locals_是Scope中变量列表。
+Scope有三个子类：
+DeclarationScope - 在运行时上下文中为变量分配存储空间
+ModuleScope - 继承自DeclarationScope，它增加了对import/export变量声明的支持。注意，import/export变量存储在模块的export table中，这点与其他变量不同。
+
+```c++
+enum VariableLocation : uint8_t {
+    UNALLOCATED, // 变量还未分配空间
+    PARAMETER, // 堆栈的参数区
+    LOCAL, // 堆栈的局部变量区
+    CONTEXT, // 堆上的上下文对象中，通过索引定位变量
+    LOOKUP, // 堆上的上下文对象中，通过名称定位变量
+    MODULE // 模块的导出表中
+};
+```
+
+ClassScope - 
+Eval
+
+
+在解析过程中，会构建Scope以便正确识别变量；JavaScirpt最终执行时，其运行时上下文其实也会利用到Scope的信息，那这是怎么做到的呢？
+
+答案在于ScopeInfo。

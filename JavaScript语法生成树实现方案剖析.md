@@ -1,5 +1,5 @@
 在构建JavaScript语法树时，如果简单一点，可以利用flex/lex做词法分析，然后使用bison/yacc做语法分析生成语法树。也可以利用antrl验证自己对JavaScript词法的精确理解。
-例如，我们想要分析下列代码：
+例如，我们想要分析下列声明语句：
 ```javascript
 var a = 0;
 var aa = 11;
@@ -193,7 +193,9 @@ class V8_EXPORT_PRIVATE Scope : public NON_EXPORTED_BASE(ZoneObject) {
 }
 ```
 其中，variables_是变量名和其对应Variable对象之间的键值对，locals_是Scope中变量列表。
+
 Scope有三个子类：
+
 DeclarationScope - 在运行时上下文中为变量分配存储空间
 ModuleScope - 继承自DeclarationScope，它增加了对import/export变量声明的支持。注意，import/export变量存储在模块的export table中，这点与其他变量不同。
 
@@ -208,9 +210,15 @@ enum VariableLocation : uint8_t {
 };
 ```
 
-ClassScope - 
-Eval
+ClassScope - 支持私有属性声明，私有属性存放在结构体RareData的private_name_map中，其定义如下：
 
+```c++
+struct RareData : public ZoneObject {
+    UnresolvedList unresolved_private_names;
+    VariableMap private_name_map;
+    Variable* brand = nullptr;
+  };
+```
 
 在解析过程中，会构建Scope以便正确识别变量；JavaScirpt最终执行时，其运行时上下文其实也会利用到Scope的信息，那这是怎么做到的呢？
 

@@ -67,10 +67,10 @@ console.log(JSON.stringify(res));
 玩耍时间结束，该真正剖析V8实现AST的时候了。当然，V8在解释执行JavaScript时也遵从那些基本的原理。其中scanner用于词法分析成token，然后又有PreParser预解析，Parser解析，最后生成AST。那么问题来了，V8为什么不直接使用现有工具用来生成AST呢？带着这个问题，我们会观察V8实现中的一些有趣点，最终尝试给出该问题的答案。
 
 1. 压缩代码量
-查看工具生成的解析代码量
   当我们根据ECMAScript.g4生成词法/语法分析器时，仅仅这两个文件的总代码量就将近1万行（针对JavaScript目标语言）。但是，V8通过手动构建词法/语法解析，parsing子目录下核心代码量仅仅大约5500行。虽然这种比较不是很严格，但是我们可以通过分析代码细节，找到一些端倪。
 
 1.1 token常量的定义
+
 在JavaScript中，有很多token常量，比如运算符、关键字、属性访问符等。所有token定义在宏TOKEN_LIST中，具体如下：
 #define TOKEN_LIST(T, K)
 其中T代表非关键字token定义，K代表关键字token定义。每个token定义包含3类信息：
@@ -86,6 +86,26 @@ enum Value : unit8_t { TOKEN_LIST(T, T) NUM_TOKENS };
 #undefine T
 ```
 这么处理其实非常巧妙，它利用编译器自动对枚举类型赋值这一特性设置符号名称的数值，同时符号总数也能在编译时计算。
+
+1.2 ParseBase解析器父类
+
+ParseBase是Parser和PreParser的父类，它采用了curiously recurring template pattern（CRTP）设计模式，也就是把派生类作为基类的模板参数，形如：
+```C++
+class V8_EXPORT_PRIVATE Parser : public NON_EXPORTED_BASE(ParserBase<Parser>) {
+    // ...
+}
+class PreParser : public ParserBase<PreParser> {
+    // ...
+}
+```
+一般情况下，基类是意识不到派生类的，为了让基类访问派生类的功能，我们一般采用虚函数的方式，也就是所谓的动态绑定。CRTP模式则可以在编译时调用派生类方法，同时也避免了虚函数表的开销。我们注意到ParserBase完全没有使用virtual函数。另外，ParseBase用到语法元素也依赖于其派生类，但是对于Parser和PreParser而言，语法元素的作用有很大差异，基本没有共性；例如，对于Parser来说，它需要生成AST树并据此生成机器码，所以语法元素都是AstNode的派生类。对于PreParser来说，语法元素主要是用于语法检查，所以它们会简单很多。所以CRTP模式帮助ParseBase省掉了很多“多态”的无用样板代码。
+
+```c++
+using Types = ParserTypes<Impl>; // Impl为派生类型
+using BlockT = typename Types::Block;
+```
+
+ParseBase负责纯粹的语法解析，Parer和PreParser负责错误检测上报、AST生成等。PreParser的主要职责？PreParse除了验证语法是否正确，它如何加速Parser？
 
 2. 内存分配优化
 
@@ -113,12 +133,23 @@ void* operator new[]( std::size_t count, std::align_val_t al ); // (since C++17)
 Zone通过AccountingAllocator进行内存占用量进行统计，Zone利用单链表管理内存块，每一个单链表节点叫做Segment。Segment最小8KB，最大32KB。每个Zone最多占用256MB。Zone的内存分配策略是，一开始至少分配8KB，如果内存不足会以指数级快速增长到64KB，之后内存不足时，以32KB线性增长。但是，如果强行分配超过32KB的空间，怎么办？只要内存占用量没有达到阈值，则根据请求size精确分配内存；否则，请求会失败。
 
 3. 解析
+
 比如符号<，正常作为运算符时，可能情况为<、<=、<<、<<=。但是，如果JavaScript内嵌在HTML文档中时，<!--也是合法的，它代表注释。
+
 4. 预解析
+
 PreParser
+
 5. AST需要包含特定信息
+
 不同工具生成的AST对比
+
 6. 性能优化
+
+6.1 使用gperf生成针对关键字的“完美”哈希
 
 通过gperf生成关键字的hash，并且它保证不会存在哈希冲突，极大提升关键字比较效率。gperf号称完美哈希，那可能会有人问，难道世间真存在这样的hash函数能完全避免冲突？答案当然是否定的！但是，如果我们知道了所有待哈希的字符串集合，完美哈希的确存在。如果对“ minimal perfect hash function”感到好奇，可以参考gperf的开发文档。
 
+6.2 控制是否在主线程解析js代码
+
+parsing_on_main_thread_

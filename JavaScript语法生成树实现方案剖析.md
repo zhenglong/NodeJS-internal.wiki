@@ -196,8 +196,7 @@ class V8_EXPORT_PRIVATE Scope : public NON_EXPORTED_BASE(ZoneObject) {
 
 Scope有三个子类：
 
-DeclarationScope - 在运行时上下文中为变量分配存储空间
-ModuleScope - 继承自DeclarationScope，它增加了对import/export变量声明的支持。注意，import/export变量存储在模块的export table中，这点与其他变量不同。
+DeclarationScope - 区分变量所在的存储空间，可存放的空间定义在VariableLocation中：
 
 ```c++
 enum VariableLocation : uint8_t {
@@ -209,6 +208,8 @@ enum VariableLocation : uint8_t {
     MODULE // 模块的导出表中
 };
 ```
+
+ModuleScope - 继承自DeclarationScope，它增加了对import/export变量声明的支持。注意，import/export变量存储在模块的export table中，这点与其他变量不同。
 
 ClassScope - 支持私有属性声明，私有属性存放在结构体RareData的private_name_map中，其定义如下：
 
